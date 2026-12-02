@@ -141,7 +141,7 @@ func (f *fakeStore) start(t *testing.T) *httptest.Server {
 			count := len(f.events)
 			f.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"count": count,
+				"count":  count,
 				"newest": newest,
 			})
 		default:

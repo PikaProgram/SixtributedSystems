@@ -2,15 +2,15 @@ package main
 
 import (
 	"context"
-	"log/slog"
-
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -156,6 +156,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", a.health)
 	mux.HandleFunc("GET /api/status", a.status)
+	mux.HandleFunc("GET /api/hazards", a.apiHazards)
 	audit := http.NewServeMux()
 	audit.HandleFunc("GET /internal/audit/events", a.auditEvents)
 	audit.HandleFunc("GET /internal/audit/checksum", a.auditChecksum)
@@ -194,6 +195,48 @@ func (a *aggregator) status(w http.ResponseWriter, _ *http.Request) {
 	platform.JSON(w, http.StatusOK, map[string]any{
 		"bmkg": a.statuses.bmkg, "pvmbg": a.statuses.pvmbg,
 		"leader": a.leader.IsLeader(),
+	})
+}
+func (a *aggregator) apiHazards(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	limit := 50
+	if raw := query.Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 {
+			lampiranError(w, http.StatusBadRequest, "invalid_limit", "limit tidak valid")
+			return
+		}
+		limit = parsed
+	}
+	source := strings.ToUpper(query.Get("source"))
+	since := query.Get("since")
+	// fetch one extra per unit so a single unit can't silently cap the page
+	pages, unavailable := a.stores.fanOutEvents(r.Context(), a.ring, source, since, limit+1)
+	items := mergePages(pages)
+	if len(items) > limit {
+		items = items[:limit]
+	}
+	events := make([]map[string]any, 0, len(items))
+	for _, e := range items {
+		events = append(events, map[string]any{
+			"hazard_id":     e.HazardID,
+			"source":        e.Source,
+			"source_ref_id": e.SourceRefID,
+			"hazard_type":   e.HazardType,
+			"severity":      e.Severity,
+			"area_name":     e.AreaName,
+			"latitude":      e.Latitude,
+			"longitude":     e.Longitude,
+			"occurred_at":   e.OccurredAt.UTC(),
+			"ingested_at":   e.IngestedAt.UTC(),
+			"attributes":    e.Attributes,
+		})
+	}
+	platform.JSON(w, http.StatusOK, map[string]any{
+		"events":            events,
+		"count":             len(events),
+		"partial":           len(unavailable) > 0,
+		"unavailable_units": unavailable,
 	})
 }
 

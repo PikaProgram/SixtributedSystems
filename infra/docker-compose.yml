@@ -1,18 +1,20 @@
 services:
   traefik:
-    image: traefik:v3.2
+    image: traefik:v3.7
     command:
       - --api.insecure=true
       - --providers.docker=true
       - --providers.docker.exposedbydefault=false
       - --entrypoints.web.address=:80
+      - --log.level=DEBUG
     ports:
       - "${TRAEFIK_PORT:-8080}:80"
       - "8088:8080"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      - DOCKER_API_VERSION=1.57
     networks: [app]
-
   postgres:
     image: postgres:17
     environment:
@@ -66,7 +68,7 @@ services:
       PVMBG_URL: http://pvmbg:8082
       BMKG_API_KEY: ${BMKG_API_KEY:-example-bmkg-key}
       PVMBG_TOKEN: ${PVMBG_TOKEN:-example-pvmbg-token}
-      POSTGRES_DSN: postgres://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-canonical}?sslmode=disable
+      AGGREGATOR_POSTGRES_DSN: postgres://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-canonical}?sslmode=disable
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
       POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-3}
       SOURCE_TIMEOUT_SECONDS: ${SOURCE_TIMEOUT_SECONDS:-4}

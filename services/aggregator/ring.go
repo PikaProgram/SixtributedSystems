@@ -45,14 +45,14 @@ func (u unit) base() string {
 //     shard (primary first); failover is a pod-level concern handled by
 //     persist() walking the candidates.
 type ring struct {
-	logger *slog.Logger
-	mu     sync.RWMutex
-	units  []unit // live units: ready pods with an IP
-	allUnits []unit // every unit the store should run, ready or not
-	shardNames []string
-	vnodeKeys      []uint64
+	logger          *slog.Logger
+	mu              sync.RWMutex
+	units           []unit // live units: ready pods with an IP
+	allUnits        []unit // every unit the store should run, ready or not
+	shardNames      []string
+	vnodeKeys       []uint64
 	vnodeShardIndex []int
-	vnodes         int
+	vnodes          int
 }
 
 func newRing(logger *slog.Logger) *ring {

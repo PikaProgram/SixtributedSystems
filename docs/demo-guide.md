@@ -1,263 +1,497 @@
-# Live Demo Runbook — M2 (kind cluster)
+# Live Demo Runbook — M2 (per Demo Milestone 2 spec)
 
-For the in-class demonstration. 45 minutes, stable-happy-paths first, chaos last.
-Namespace: `$NS = sistem-informasi-kebencanaan-bnpb`. Cluster: kind `smoke`
-(2 nodes: smoke-control-plane + smoke-worker). The 2-VM k3s variant only
-changes pre-flight A — every scene works unchanged.
+Setiap langkah di bawah ini berisi perintah siap salin (copy-paste) untuk
+mereka — dari meluncurkan aplikasi sampai menguji semua masalah P1–P5.
+Ikuti urutan: Bagian 1 (arsitektur), Bagian 2 (menjalankan aplikasi), Bagian 3
+(P1–P5 live run).
 
-Companion docs: `docs/demo-script.md` (P8.3 video script), `docs/game-day.md`
-(P5.6 playbook), `docs/report-m2.md` (evidence table, criteria 1–7).
+## Fakta cepat
 
-## Pre-flight (do at least 15 min before, once)
+| Item | Nilai |
+|---|---|
+| Cluster | kind `smoke`, 2 node (`smoke-control-plane`, `smoke-worker`), k3s v1.31.2 |
+| kubectl | `/home/liro/.local/bin/kubectl` v1.37.3, context `kind-smoke` |
+| Namespace | `NS=sistem-informasi-kebencanaan-bnpb` |
+| Helm release | `sixtributed` |
+| `AUDIT_TOKEN` | `smoke-audit-token` (terverifikasi di cluster live) |
+| Feed Satelit token | `IkU8YgSRc2n1kQSfRqP5ZIMZc2sMFVnBY0CS_IsPTi0` |
+| Kunci Sensor Pantai | `27-SixtributedSeventems.635P2LwJoCcaERTRsSir8-7GHFA9rPqBSHP1ghmBpLQ` |
+| Tester Agent key (secret) | `27-SixtributedSeventems.0k3Ad7y3cbnMCxeirNVuN7PDydsqpABo8zo2BQBsHP8` |
+| Tester Agent digest (SPEC — pakai ini) | `sustuna/tester-agent@sha256:a8ca530d908419dfc6871cc01b5747655aededfda791bd76f6d80894bed6f00d` |
+| Sensor image | `sustuna/sensor-pantai@sha256:51fbd90d3891ad6e9f5768ad330ffb65205644cb29e50da65c7538f2e0b4397d` |
+| Dataset P1 | `demo/seismic_events.jsonl.gz` — 25.001 event, checksum `8600358903602dad850c6a5bd96b670336ad0d4ffd9a69932dea25c58b344f0f` |
 
-### A. Cluster health gates
+Setup lingkungan (sekali di awal sesi):
 
 ```bash
-export KUBECONFIG=$HOME/.kube/config
-NS=sistem-informasi-kebencanaan-bnpb
-alias k=/tmp/kubectl   # or your kubectl path
+export NS=sistem-informasi-kebencanaan-bnpb
 export AUDIT_TOKEN=smoke-audit-token
-
-k get nodes                                  # 2 nodes, Ready
-k get pods -n $NS --no-headers | wc -l       # 27
-k get pods -n $NS --no-headers | grep -v Running   # must print nothing
-k get pods -n $NS -l app=store-unit          # 6 store pods (3 shards x primary+standby)
-k get lease -n $NS aggregator-leader -o jsonpath='{.spec.holderIdentity}'; echo
+export SATELLITE_TOKEN=IkU8YgSRc2n1kQSfRqP5ZIMZc2sMFVnBY0CS_IsPTi0
+export PANTAI_KEY='27-SixtributedSeventems.635P2LwJoCcaERTRsSir8-7GHFA9rPqBSHP1ghmBpLQ'
+export PVMBG_TOKEN=example-pvmbg-token
+export KUBECTL=/home/liro/.local/bin/kubectl   # atau `kubectl` bila sudah di PATH
 ```
 
-Expected: 27/27 Running, one leader lease, 6 store pods. If anything is not
-Running: `k rollout restart deploy/<name> -n $NS` for the offender, or
-`helm upgrade sixtributed infra/helm/sixtributed -n $NS` to re-apply.
+---
 
-### B. Token checks (all three must return 200/JSON before the demo)
+# Bagian 1 — Penjelasan Arsitektur & Decision Making
+
+Paparkan `docs/architecture.drawio`, jelaskan perubahan M1→M2 (RabbitMQ →
+Redpanda, store tunggal → sharded store 3 replika, polling → SSE satellite
+feed, deployment Docker Compose → Kubernetes) dan alasan tech stack.
+
+Tunjukkan diagram cocok dengan pod yang berjalan:
 
 ```bash
-k port-forward -n $NS svc/auth-service 18090:8091 >/dev/null 2>&1 & P1=$!
-k port-forward -n $NS svc/aggregator   18092:8090 >/dev/null 2>&1 & P2=$!
+kubectl get nodes -o wide
+kubectl get pods -n $NS -o wide
+kubectl get pods -n $NS --show-labels | grep store-unit
+kubectl get pods -n $NS -l app=aggregator -o wide
+kubectl get lease -n $NS aggregator-leader -o jsonpath='{.spec.holderIdentity}'; echo
+kubectl get statefulset -n $NS
+```
+
+Arahkan pada: 6 store pod (3 shard × primary+standby, label `shard=` dan
+`replica=`), 1 lease holder dari 3 replica aggregator, `redpanda-0` sebagai
+event backbone, tiap pod membawa label `role`.
+
+---
+
+# Bagian 2 — Panduan Menjalankan Aplikasi (dari nol)
+
+## 2.1 Build & load semua image ke cluster
+
+```bash
+cd ~/dev/personal/school/assignments/AAT/SixtributedSystems
+KIND_CLUSTER=smoke ./scripts/build-and-load-images.sh
+```
+
+> Untuk cluster k3s 2-VM: `./scripts/build-and-load-images.sh` (default
+> `K3S_NODES="vagrant@192.168.56.10 vagrant@192.168.56.11"`), atau
+> `./scripts/create-vms.sh` dulu bila VM belum ada.
+
+## 2.2 Konfigurasi environment
+
+```bash
+cp .env.example .env        # nilai contoh sudah cukup untuk demo lokal
+# khusus M2, sinkronkan secret berikut ke infra/helm/values-prod.yaml:
+#   SATELLITE_TOKEN, PANTAI_AUTH_TOKEN, AUDIT_TOKEN, JWT_SIGNING_KEY, dst.
+```
+
+## 2.3 Deploy (satu perintah)
+
+```bash
+kubectl create namespace $NS --dry-run=client -o yaml | kubectl apply -f -
+# kind smoke (2 node): pinning shard + sebaran aggregator via values-kind.yaml
+helm upgrade --install sixtributed ./infra/helm/sixtributed \
+  -n $NS --create-namespace -f infra/helm/values-kind.yaml
+```
+
+> `infra/helm/values-kind.yaml` menyetel `store.nodes: [smoke-control-plane,
+> smoke-worker]` dan nodeAffinity aggregator (pantulan `values-prod.yaml` untuk
+> nama node kind). Klaster k3s: pakai `-f infra/helm/values-prod.yaml`.
+> Jalankan `./scripts/bootstrap-cluster.sh` hanya bila klaster k3s belum ada
+> (idempotent; parameter `NODE_A_IP`, `NODE_B_IP`, `SSH_USER`).
+
+## 2.4 Pasang Sensor Pantai (P5) — profil exam + kunci
+
+```bash
+# 1. Secret 'pantai-key' berisi berkas 'key' (satu baris kunci)
+printf '%s' "$PANTAI_KEY" > /tmp/pantai-key
+kubectl create secret generic pantai-key -n $NS \
+  --from-file=key=/tmp/pantai-key \
+  --dry-run=client -o yaml | kubectl apply -f -
+rm -f /tmp/pantai-key
+
+# 2. Set profil exam (sesuai email asisten)
+kubectl set env deploy/sensor-pantai -n $NS PANTAI_PROFILE=exam PANTAI_SEED=42
+
+# 3. Pasang volume key di /var/run/pantai (uncomment blok di manifest, lalu apply)
+#    Blok yang diaktifkan di infra/manifests/sensor-pantai.yaml:
+#      volumeMounts: - {name: key, mountPath: /var/run/pantai, readOnly: true}
+#      volumes:      - name: key
+#                      secret: {secretName: pantai-key}
+kubectl apply -f infra/manifests/sensor-pantai.yaml
+kubectl rollout status deploy/sensor-pantai -n $NS
+```
+
+Cek kesehatan sensor (jawaban benar: `{"status":"ok"}`):
+
+```bash
+kubectl port-forward -n $NS deploy/sensor-pantai 18080:8080 >/dev/null 2>&1 & SP=$!
 sleep 2
+curl -s http://localhost:18080/healthz; echo
+kill $SP 2>/dev/null
+```
+
+## 2.5 Verifikasi status semua service
+
+```bash
+kubectl get nodes                                   # 2 nodes, Ready
+kubectl get pods -n $NS --no-headers | wc -l        # 26
+kubectl get pods -n $NS --no-headers | grep -v Running   # harus kosong
+kubectl get pods -n $NS -l app=store-unit           # 6 store pods
+kubectl get lease -n $NS aggregator-leader -o jsonpath='{.spec.holderIdentity}'; echo
+```
+
+Jika ada pod bermasalah:
+
+```bash
+kubectl rollout restart deploy/<nama> -n $NS
+helm upgrade sixtributed ./infra/helm/sixtributed -n $NS   # re-apply release
+```
+
+## 2.6 Token & health check (semua harus 200/JSON)
+
+```bash
+kubectl port-forward -n $NS svc/auth-service 18090:8091 >/dev/null 2>&1 & P1=$!
+kubectl port-forward -n $NS svc/aggregator   18092:8090 >/dev/null 2>&1 & P2=$!
+sleep 3
 
 # 1. client token (media role)
-curl -sS -X POST localhost:18090/token -H 'Content-Type: application/json' \
-  -d '{"client_id":"media","client_secret":"media-secret"}' | jq -r .access_token
+MEDIA_TOKEN=$(curl -sS -X POST localhost:18090/token \
+  -H 'Content-Type: application/json' \
+  -d '{"client_id":"media","client_secret":"media-secret"}' | jq -r .access_token)
+echo "token len: ${#MEDIA_TOKEN}"
 
 # 2. audit API reachable
 curl -sS -H "Authorization: Bearer $AUDIT_TOKEN" \
-  'localhost:18092/internal/audit/events?limit=1' | jq '.partial'
+  'localhost:18092/internal/audit/events?limit=1' | jq '{partial, count: (.items|length)}'
 
-# 3. satellite feed token valid (see C) — ingestor must not be looping 401
-k logs -n $NS deploy/feed-ingestor --since=60s | grep -c 401   # expect 0
-kill $P1 $P2
+# 3. satellite feed token valid — ingestor tidak looping 401 (harus 0)
+kubectl logs -n $NS deploy/feed-ingestor --since=60s | grep -c 401
+
+kill $P1 $P2 2>/dev/null
 ```
 
-### C. Satellite token (one-time)
-
-If `grep -c 401` above is non-zero, the placeholder token is still installed:
+Bila langkah 3 non-zero, pasang ulang token satelit:
 
 ```bash
-SATELLITE_TOKEN=wZfZkAkido6H5tHhMAF_OMUTyrGcU3X5zLeGxXbHcTE
-k create secret generic feed-ingestor-secret \
-  --from-literal=SATELLITE_TOKEN=$SATELLITE_TOKEN -n $NS --dry-run=client -o yaml \
-| k apply -f -
-k rollout restart deploy/feed-ingestor -n $NS
+kubectl create secret generic feed-ingestor-secret \
+  --from-literal=SATELLITE_TOKEN=$SATELLITE_TOKEN -n $NS \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl rollout restart deploy/feed-ingestor -n $NS
 ```
 
-Verified 2026-11-19: after patch, ingestor connects to
-`https://satellite.naufarrel.dev` (base URL baked in via `SATELLITE_URL`,
-default in `services/feed-ingestor/main.go:98`) and WILDFIRE count climbs ~1/10 s.
-
-## Scene 1 — Architecture walkthrough (5 min)
-
-**Say:** one diagram walk, then match the diagram to running pods.
+## 2.7 Core request paths dengan `time_total`
 
 ```bash
-k get pods -n $NS -o wide          # node column, 27 pods
-k get pods -n $NS --show-labels | grep store-unit   # shard-N + replica labels
-k get pods -n $NS -l app=aggregator -o wide   # 3 replicas, one holds the lease
-```
+kubectl port-forward -n $NS svc/auth-service 18090:8091 >/dev/null 2>&1 & P1=$!
+kubectl port-forward -n $NS svc/client-api   18091:8080 >/dev/null 2>&1 & P2=$!
+kubectl port-forward -n $NS svc/aggregator   18092:8090 >/dev/null 2>&1 & P3=$!
+sleep 3
 
-**Point at:** the 6 store pods (3 shards × 2 replicas), the lease holder
-("this is the only pod running the shard controller"), redpanda as the event
-backbone.
-
-## Scene 2 — Core request paths with time_total (5 min)
-
-```bash
-k port-forward -n $NS svc/auth-service 18090:8091 >/dev/null 2>&1 & P1=$!
-k port-forward -n $NS svc/client-api   18091:8080 >/dev/null 2>&1 & P2=$!
-k port-forward -n $NS svc/aggregator   18092:8090 >/dev/null 2>&1 & P3=$!
-sleep 2
-
-MEDIA_TOKEN=$(curl -sS -X POST localhost:18090/token -H 'Content-Type: application/json' \
+MEDIA_TOKEN=$(curl -sS -X POST localhost:18090/token \
+  -H 'Content-Type: application/json' \
   -d '{"client_id":"media","client_secret":"media-secret"}' | jq -r .access_token)
 
-# Cakupan 3: latency per endpoint
 curl -w '\ntime_total: %{time_total}s\n' -H "Authorization: Bearer $MEDIA_TOKEN" \
   'localhost:18091/api/hazards?limit=5'
 curl -w '\ntime_total: %{time_total}s\n' -H "Authorization: Bearer $AUDIT_TOKEN" \
   'localhost:18092/internal/audit/events?limit=5'
 curl -w '\ntime_total: %{time_total}s\n' -H "Authorization: Bearer $AUDIT_TOKEN" \
   'localhost:18092/internal/audit/checksum?source=BMKG'
-kill $P1 $P2 $P3
+
+kill $P1 $P2 $P3 2>/dev/null
 ```
 
-**Say:** every response carries `time_total`; BMKG mock delays ~100 ms,
-PVMBG 500–3000 ms, audit reads are scatter-gather over 6 units.
+Narasikan: BMKG mock delay ~100 ms, PVMBG 500–3000 ms, audit read =
+scatter-gather ke 6 store unit.
 
-## Scene 3 — Live ingest + exactly-once (5 min)
+---
 
-**Say:** the feed is a live SSE stream from the real satellite endpoint; the
-ingestor dedups by key and the checksum proves it.
+# Bagian 3 — Demonstrasi & Analisis Skenario Pengujian (P1–P5)
+
+Jalankan live run; jelaskan interaksi antar-service, perubahan state/data,
+penanganan event/message, dan respons sistem — bukan hanya hasil akhir.
+
+Buka log Tester Agent di panel samping (wajib tampil di video):
 
 ```bash
-# live SSE (public stream, 2 lines is enough to show)
-curl -N --max-time 5 -H "Authorization: Bearer $SATELLITE_TOKEN" \
-  https://satellite.naufarrel.dev/v1/stream | head -2
+kubectl logs -n tester-agent -l app=tester-agent -f
+```
 
-k port-forward -n $NS svc/aggregator 18092:8090 >/dev/null 2>&1 & P=$!
+## Langkah 1 — Verifikasi digest Tester Agent
+
+```bash
+# digest harus cocok dengan SPEC (bukan info.txt):
+# sustuna/tester-agent@sha256:a8ca530d908419dfc6871cc01b5747655aededfda791bd76f6d80894bed6f00d
+grep -o 'sustuna/tester-agent@sha256:[a-f0-9]*' manifest.yaml
+```
+
+## Langkah 2 — Pasang Tester Agent
+
+```bash
+# Secret di namespace tester-agent, berkas bernama 'key' (dari info.txt)
+kubectl create namespace tester-agent --dry-run=client -o yaml | kubectl apply -f -
+printf '%s' '27-SixtributedSeventems.0k3Ad7y3cbnMCxeirNVuN7PDydsqpABo8zo2BQBsHP8' > /tmp/ta-key
+kubectl create secret generic tester-agent-key -n tester-agent \
+  --from-file=key=/tmp/ta-key --dry-run=client -o yaml | kubectl apply -f -
+rm -f /tmp/ta-key
+
+kubectl apply -f manifest.yaml
+kubectl rollout status ds/tester-agent -n tester-agent
+kubectl get pods -n tester-agent -o wide
+```
+
+Pastikan 1 pod tester-agent `Running` di **setiap** node termasuk
+control-plane. Tangkap layar output ini.
+
+## Langkah 3 — Cek daftar skenario latihan
+
+```bash
+kubectl exec -n tester-agent daemonset/tester-agent -- /app list
+```
+
+Tersedia: `kill-store`, `wipe-node`, `clock-skew`, `partition`, `kill-leader`,
+`schema`. (Untuk rekaman ujian: `/app run exam p1` … `p5`; latihan kapan saja
+dengan `/app run practice <nama>`.)
+
+## Langkah 4 — Siapkan Feed Satelit (P4)
+
+Sekali saja, **saat mulai merekam** (panggilan kedua tidak membuat sesi baru):
+
+```bash
+curl -X POST -H "Authorization: Bearer $SATELLITE_TOKEN" \
+  https://satellite.naufarrel.dev/v1/exam/start
+```
+
+Aliran berjalan dari offset 0, kecepatan 60x:
+
+```bash
+curl -N --max-time 8 -H "Authorization: Bearer $SATELLITE_TOKEN" \
+  https://satellite.naufarrel.dev/v1/stream | head -2
+```
+
+## Langkah 5 — Siapkan Sensor Pantai (P5)
+
+Sudah dipasang di Bagian 2.4 (profil `exam`, seed 42, secret `pantai-key` →
+`/var/run/pantai`). Verifikasi:
+
+```bash
+kubectl port-forward -n $NS deploy/sensor-pantai 18080:8080 >/dev/null 2>&1 & SP=$!
 sleep 2
+curl -s http://localhost:18080/healthz; echo   # {"status":"ok"}
+kill $SP 2>/dev/null
+```
+
+---
+
+## Langkah 6 — Demo P1 (kehilangan node penyimpanan)
+
+**1. Tampilkan sebaran shard & replica per node:**
+
+```bash
+kubectl get pods -n $NS -l app=store-unit -o wide
+kubectl get pods -n $NS -l app=store-unit \
+  -o custom-columns='POD:.metadata.name,NODE:.spec.nodeName,SHARD:.metadata.labels.shard,REPLICA:.metadata.labels.replica'
+```
+
+> kind-smoke kini 2-node sesuai spek demo: `store.nodes` aktif
+> (`values-kind.yaml`) sehingga primary dan standby tiap shard berada di node
+> berbeda (shard-0/2 primary di control-plane, shard-1 primary di worker) —
+> inilah prasyarat P1. Bandingkan dengan `values-prod.yaml` (`node-a`/`node-b`)
+> untuk varian k3s. Node control-plane sudah di-untaint agar schedulable
+> (setara server k3s).
+
+**2. Jalankan skenario latihan:**
+
+```bash
+kubectl exec -n tester-agent daemonset/tester-agent -- /app run practice kill-store
+# untuk uji hilangnya data (wipe):
+kubectl exec -n tester-agent daemonset/tester-agent -- /app run practice wipe-node
+```
+
+**3. Tampilkan pemulihan — setiap permintaan tetap dijawab (lengkap atau
+penanda sebagian):**
+
+```bash
+kubectl get pods -n $NS -l app=store-unit -o wide    # lihat pod mati/reschedule
+curl -s -H "Authorization: Bearer $AUDIT_TOKEN" \
+  'localhost:18092/internal/audit/events?limit=1' | jq '{partial, unavailable_units}'
+# partial:false = replica standby masih melayani
+# partial:true  = seluruh shard hilang → ditandai, bukan 500
+```
+
+**4. Bandingkan jumlah & checksum dengan Audit API:**
+
+```bash
+curl -s -H "Authorization: Bearer $AUDIT_TOKEN" \
+  'localhost:18092/internal/audit/checksum?source=BMKG' | jq '{count, partial, checksum}'
+# catat count+checksum SEBELUM dan SESUDAH kill-store → harus identik
+# setelah unit kembali: partial kembali false, count sama
+```
+
+Narasikan: sync replication R=2/2 → standby punya semua baris yang sudah
+di-ack; auto-promotion ≤7 s; `hazard_id` upsert idempoten.
+
+---
+
+## Langkah 7 — Demo P2 (aggregator dan jam)
+
+```bash
+# catat leader sebelumnya
+kubectl get lease -n $NS aggregator-leader -o jsonpath='{.spec.holderIdentity}'; echo
+
+kubectl exec -n tester-agent daemonset/tester-agent -- /app run practice kill-leader
+kubectl exec -n tester-agent daemonset/tester-agent -- /app run practice clock-skew
+```
+
+Tampilkan failover dan tidak ada dua instance menyimpan hasil sama:
+
+```bash
+sleep 8
+# leader berpindah ke replica lain:
+kubectl get lease -n $NS aggregator-leader -o jsonpath='{.spec.holderIdentity}'; echo
+kubectl get pods -n $NS -l app=aggregator -o wide
+
+# ingest tetap jalan & tidak ada duplikat:
+curl -s -H "Authorization: Bearer $AUDIT_TOKEN" \
+  'localhost:18092/internal/audit/events?limit=3' | jq '[.items[].hazard_id] | unique | length'
+kubectl logs -n $NS deploy/aggregator --since=3m | grep -i 'leader\|lease\|fence' | tail -10
+```
+
+Narasikan: hanya leader yang polling & menulis; lease Kubernetes gagal-over ke
+standby; upsert deterministik `hazard_id` mencegah dua instance menyimpan
+hasil sama.
+
+---
+
+## Langkah 8 — Demo P3 (skema dan DLQ)
+
+```bash
+kubectl exec -n tester-agent daemonset/tester-agent -- /app run practice schema
+```
+
+Tampilkan pesan yang gagal diproses, alasannya, dan pemrosesan ulang:
+
+```bash
+# pesan terparkir + alasan:
+curl -s -H "Authorization: Bearer $AUDIT_TOKEN" \
+  'localhost:18092/internal/audit/unprocessed' | jq .
+
+# alasan dari log aggregator (schema-incompatible → parked):
+kubectl logs -n $NS deploy/aggregator --since=5m | \
+  grep -iE 'park|schema|dlq|unprocessed' | tail -20
+```
+
+Setelah skenario memperbaiki skema, pesan di-replay:
+
+```bash
+kubectl port-forward -n $NS svc/aggregator 18092:8090 >/dev/null 2>&1 & P=$!
+sleep 2
+curl -s -X POST -H "Authorization: Bearer $AUDIT_TOKEN" \
+  'localhost:18092/internal/admin/replay' | jq .
+curl -s -H "Authorization: Bearer $AUDIT_TOKEN" \
+  'localhost:18092/internal/admin/replay/stats' | jq .
+kill $P 2>/dev/null
+# parked count harus turun ke 0 — tidak ada pesan dibuang diam-diam
+```
+
+Alternatif manual: `AUDIT_TOKEN=$AUDIT_TOKEN ./scripts/replay.sh --all`.
+
+---
+
+## Langkah 9 — Demo P4 (feed satelit)
+
+Tampilkan aliran Feed Satelit masuk, lalu jumlah kebakaran (WILDFIRE) yang
+diperbarui:
+
+```bash
+kubectl port-forward -n $NS svc/aggregator 18092:8090 >/dev/null 2>&1 & P=$!
+sleep 2
+
 C1=$(curl -sS -H "Authorization: Bearer $AUDIT_TOKEN" \
   'localhost:18092/internal/audit/checksum?source=WILDFIRE')
 echo "$C1" | jq '{count, partial}'
+
 sleep 15
 curl -sS -H "Authorization: Bearer $AUDIT_TOKEN" \
   'localhost:18092/internal/audit/checksum?source=WILDFIRE' \
   | jq --argjson c "$(echo "$C1" | jq .count)" '{before: $c, after: .count, partial}'
-kill $P
+kill $P 2>/dev/null
 ```
 
-**Say:** count grows (live ingest), checksum is stable per row set,
-`partial:false` — all 6 store units answered.
+Narasikan: SSE dari `satellite.naufarrel.dev` → feed-ingestor dedup by key →
+Redpanda `detections.raw` → fire-builder → store; `count` tumbuh (live ingest),
+`partial:false` = semua 6 unit menjawab.
 
-## Scene 4 — Failover drill (12 min, the centerpiece)
-
-This is criterion 4 evidence, verified end-to-end 2026-11-19. Run it in a
-single terminal, narrating each step.
-
-### 4a. Normal failover (primary dies, standby promotes)
+Opsional — surge/catch-up (harus ≤60 s):
 
 ```bash
-k port-forward -n $NS svc/aggregator 18092:8090 >/dev/null 2>&1 & P=$!
+export SATELLITE_TOKEN AUDIT_TOKEN
+export AGGREGATOR_URL=http://localhost:18092
+./scripts/surge-test.sh        # cetak time_to_caught_up_seconds= (<=60)
+```
+
+---
+
+## Langkah 10 — Demo P5 (sensor pantai)
+
+Tampilkan kejadian kritis sampai penerima notifikasi + latensinya. Uji
+gangguan jaringan dengan `partition`:
+
+```bash
+kubectl exec -n tester-agent daemonset/tester-agent -- /app run practice partition
+```
+
+Sambil partition berjalan, tampilkan respons sistem:
+
+```bash
+kubectl get pods -n $NS | grep sensor-pantai
+kubectl logs -n $NS deploy/sensor-pantai --tail=5
+kubectl logs -n $NS deploy/coastal-gateway --since=30s | grep -iv request_complete | tail -5
+
+# state circuit-breaker & stale serving (port-forward; image tidak punya wget):
+kubectl port-forward -n $NS svc/coastal-gateway 18110:8110 >/dev/null 2>&1 & CG=$!
 sleep 2
-k port-forward -n $NS pod/store-standby-0-0 29201:8100 >/dev/null 2>&1 & PS=$!
-sleep 2
-echo "before: $(curl -s localhost:29201/health)"     # role: standby
-
-k scale statefulset store-primary-0 -n $NS --replicas=0   # kill the primary
-sleep 12
-echo "after:  $(curl -s localhost:29201/health)"     # role: primary (auto-promoted)
-kill $PS
-# reads stay complete: the promoted standby holds the synced copy
-curl -s -H "Authorization: Bearer $AUDIT_TOKEN" \
-  'localhost:18092/internal/audit/events?limit=1' | jq '{partial, unavailable_units}'
+curl -s http://localhost:18110/internal/coastal/stats | jq .
+# expect: breaker "open"/"half-open", stale_serving true selama gangguan
+kill $CG 2>/dev/null
 ```
 
-**Say:** sync replication (R=2/2) means the standby already has every acked
-row; the store's auto-promotion guard promotes it in ≤7 s; writes route there
-via the ring's candidate order (primary first, then standby).
-
-### 4b. Split-brain resolution (the primary comes back)
+Setelah partition selesai, jalankan ulang — breaker kembali `closed`, sensor
+`{"status":"ok"}`:
 
 ```bash
-k scale statefulset store-primary-0 -n $NS --replicas=1
-k wait --for=condition=Ready pod/store-primary-0-0 -n $NS --timeout=120s
-sleep 15   # one shard-controller tick (10 s interval)
-
-# controller demoted the returning unit — check leader logs:
-k logs -n $NS deploy/aggregator --since=2m | grep shard_role_flip
-# expect: {"unit":"store-primary-0-0","role":"standby","reason":"split-brain: ..."}
+kubectl port-forward -n $NS deploy/sensor-pantai 18080:8080 >/dev/null 2>&1 & SP=$!
+sleep 2; curl -s http://localhost:18080/healthz; echo; kill $SP 2>/dev/null
 ```
 
-**Say:** two primaries briefly coexist; writes stay safe by idempotent upsert
-in that window; the controller keeps the freshest unit (max ingested_at) and
-demotes the other, which then re-syncs as standby.
+Narasikan: capture → store → notifier bertahan saat sensor gagal; breaker buka
+setelah 3 kegagalan beruntun ("berhenti mengetuk pintu yang tidak pernah
+dibuka"), observasi stale tetap disajikan; target 99.5% ≤5 s (lihat
+`docs/game-day.md`).
 
-### 4c. Whole-shard loss → honest partial reads (the contract)
+---
+
+## Langkah 11 — Tampilkan log Tester Agent (wajib)
 
 ```bash
-k scale statefulset store-primary-0 store-standby-0 -n $NS --replicas=0
-sleep 8
-# 200 with a marker, never 500:
-curl -s -H "Authorization: Bearer $AUDIT_TOKEN" \
-  'localhost:18092/internal/audit/events?limit=1' \
-  | tee /tmp/audit-partial.json | jq '{partial, unavailable_units}'
-curl -s -H "Authorization: Bearer $AUDIT_TOKEN" \
-  'localhost:18092/internal/audit/checksum?source=BMKG' \
-  | tee /tmp/checksum-partial.json | jq '{count, partial, unavailable_units}'
-# restore and show the marker clears
-k scale statefulset store-primary-0 store-standby-0 -n $NS --replicas=1
-sleep 30
-curl -s -H "Authorization: Bearer $AUDIT_TOKEN" \
-  'localhost:18092/internal/audit/checksum?source=BMKG' | jq '{count, partial}'
-kill $P
+kubectl logs -n tester-agent -l app=tester-agent -f
 ```
 
-**Say (when partial appears):** "the data for this shard is missing, so we
-mark it rather than show a wrong number silently" — Lampiran A's exact
-requirement. **Timing note:** right after `--replicas=0` the pods keep
-serving during their grace period and `partial:false` is the honest answer;
-wait ~8 s for them to stop serving. If the window is missed, redo the two
-`scales` — the drill is idempotent.
+Setiap gangguan tercatat di sini — biarkan panel ini terlihat selama P1–P5.
 
-## Scene 5 — Surge test (5 min)
+---
 
-```bash
-export SATELLITE_TOKEN=wZfZkAkido6H5tHhMAF_OMUTyrGcU3X5zLeGxXbHcTE
-AGGREGATOR_URL=http://localhost:18092 ./scripts/surge-test.sh
-```
+## Kontingensi per skenario
 
-(A port-forward on 18092 must be up — reopen Scene 2's P3 if needed.)
-**Say:** the assistant triggers a speed bump on the feed; we show backlog
-drain and catch-up time, bounded by `CAUGHT_UP_DEADLINE`.
+| Gejala | Perbaikan |
+|---|---|
+| Pod tidak Running | `kubectl rollout restart deploy/<nama> -n $NS` |
+| Seluruh release rusak | `helm upgrade sixtributed ./infra/helm/sixtributed -n $NS` |
+| feed-ingestor loop 401 | Pasang ulang secret `SATELLITE_TOKEN` + restart deploy |
+| audit 401 | `export AUDIT_TOKEN=smoke-audit-token` |
+| auth 401 pada `/api/hazards` | Ambil token baru (JWT kedaluwarsa) |
+| `partial:true` saat P1 (harus false) | Store unit mati: `kubectl get pods -l app=store-unit` → restart yang mati |
+| port-forward mati tengah skenario | Jalankan ulang baris port-forward tersebut |
+| tester-agent tidak ada pod | `kubectl rollout status ds/tester-agent -n tester-agent` |
 
-If the assistant doesn't trigger the surge on cue: `TRIGGER=manual
-./scripts/surge-test.sh` prints instructions and waits for Enter.
+## Pengumpulan video
 
-## Scene 6 — Sensor pantai resilience (4 min)
-
-The sensor runs in `practice` profile (seed 42, speed 60) with token auth
-(`pantai-token` secret). Slow/failing sensor responses are forced by
-`scripts/scenarios.sh`'s fallback (patch sensor-pantai resources) — see
-`docs/game-day.md` for the measurement loop.
-
-```bash
-k get pods -n $NS | grep sensor-pantai
-k logs -n $NS deploy/sensor-pantai --tail=5
-k logs -n $NS deploy/coastal-gateway --since=30s | grep -iv request_complete | tail -5
-```
-
-**Say:** capture → store → notifier path survives slow sensor responses; the
-99.5% ≤5 s target and counters are defined in game-day.md.
-
-## Scene 7 — DLQ replay (4 min)
-
-```bash
-AGGREGATOR_URL=http://localhost:18092 ./scripts/replay.sh --all
-curl -s -H "Authorization: Bearer $AUDIT_TOKEN" \
-  'localhost:18092/internal/admin/replay/stats' | jq .
-```
-
-**Say:** parked/retrying messages survive a schema fix and are replayed —
-no message is silently dropped (Problem 3.4).
-
-## If it breaks — per-scene contingencies
-
-| Symptom | Fix |
-| --- | --- |
-| Any pod not Running | `k rollout restart deploy/<name> -n $NS` |
-| Whole release sick | `helm upgrade sixtributed infra/helm/sixtributed -n $NS` |
-| feed-ingestor 401 loop | Re-run pre-flight C (token patch + restart) |
-| audit returns 401 | `export AUDIT_TOKEN=smoke-audit-token` |
-| auth 401 on /api/hazards | Get a fresh token (Scene 2 step 1); JWTs expire |
-| partial:true in Scene 2/3 (should be false) | A store unit is down: `k get pods -l app=store-unit` → restart the dead one |
-| store pod stuck Pending | Node resource pressure on smoke-worker: free the terminating pods (`k delete pod <p> --force --grace-period=0`) |
-| shard_role_flip storm in aggregator logs | Two primaries: wait one 10 s tick; if unresolved, `k rollout restart deploy/aggregator -n $NS` (leader re-election) |
-| port-forward died mid-scene | Re-run that scene's port-forward line; all forwards are disposable |
-| Surge never triggered | `TRIGGER=manual ./scripts/surge-test.sh` and narrate the manual path |
-| kind cluster itself down | Rebuild: `/tmp/kind create cluster --name smoke --config /tmp/kind-config.yaml` + `KIND_CLUSTER=smoke ./scripts/build-and-load-images.sh` + `helm install sixtributed infra/helm/sixtributed -n $NS --create-namespace` (~8 min) |
-
-## Not covered here
-
-- Video recording structure and per-member code walkthrough: `docs/demo-script.md`.
-- Game-day reliability math (99.5 % / ≤5 s window): `docs/game-day.md`.
-- 2-VM k3s specifics (vagrant up, values-prod secrets, node pinning):
-  `scripts/create-vms.sh` + `infra/helm/values-prod.yaml` — scenes are identical.
+POST ke `https://satellite.naufarrel.dev/v1/video` dengan body
+`{"url": "https://..."}`. Tenggat: **Rabu, 3 Desember 2026, 23.59 WIB**.
+Wajib YouTube, **TANPA shortener**, public/unlisted.
+Judul: `Demo IF4031 - <No Kelompok> - <Nama Kelompok> - 2026`.
+Sertakan deskripsi ringkasan isi video.

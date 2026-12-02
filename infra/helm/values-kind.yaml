@@ -1,0 +1,31 @@
+# Overlay for the kind `smoke` cluster (smoke-control-plane + smoke-worker).
+# Mirrors values-prod.yaml's 2-node pinning with kind node names; the demo spec
+# requires a minimal 2-node cluster with separate kernels. Apply with:
+#   helm upgrade sixtributed ./infra/helm/sixtributed -n <ns> \
+#     --reuse-values -f infra/helm/values-kind.yaml
+
+components:
+  aggregator:
+    replicas: 3
+    # Spread replicas across the two kind nodes (same shape as values-prod).
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: kubernetes.io/hostname
+                  operator: In
+                  values: [smoke-control-plane, smoke-worker]
+      podAntiAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: aggregator
+
+# Store: shard N's primary pins to nodes[N mod 2], its standby to the other
+# node, so a shard's two copies never share a node (P1 premise).
+store:
+  nodes: [smoke-control-plane, smoke-worker]
